@@ -1,6 +1,6 @@
 # 밴드에 넣기
 
-[패치한 Gadgetbridge](../gadgetbridge)가 필요합니다. 아래에서는 앱 이름인 **Gadgetbridge 11A**로 부릅니다. 정식 Gadgetbridge와 따로 설치되고, 활동 기록을 가져가거나 지우지 않습니다.
+패치한 Gadgetbridge가 필요합니다. [릴리스](https://github.com/ImBada/band11active-watchface/releases/latest)에서 APK를 받거나 [직접 빌드](../gadgetbridge)합니다. 아래에서는 앱 이름인 **Gadgetbridge 11A**로 부릅니다. 정식 Gadgetbridge와 따로 설치되고, 활동 기록을 가져가거나 지우지 않습니다.
 
 ## 지켜야 할 것
 

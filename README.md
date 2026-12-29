@@ -16,7 +16,7 @@
 | [`docs/format.md`](docs/format.md) | 파일 형식 |
 | [`gadgetbridge/`](gadgetbridge) | 11 액티브 페이스를 넣을 수 있게 하는 Gadgetbridge 패치와 빌드 방법 |
 
-완성된 워치페이스, 샤오미 공식 페이스 파일, 빌드된 APK는 들어 있지 않습니다.
+패치한 Gadgetbridge의 APK는 [릴리스](https://github.com/ImBada/band11active-watchface/releases/latest)에서 받을 수 있습니다. 완성된 워치페이스와 샤오미 공식 페이스 파일은 들어 있지 않습니다.
 
 ## 빠른 시작
 
@@ -37,7 +37,7 @@ python3 my_face.py
 WATCHFACE_FONT=/path/to/font.ttf python3 my_face.py
 ```
 
-밴드에 넣으려면 [패치한 Gadgetbridge](gadgetbridge)가 필요합니다. 정식 Gadgetbridge는 이 형식을 거부합니다(2026-12-28 기준).
+밴드에 넣으려면 [패치한 Gadgetbridge](https://github.com/ImBada/band11active-watchface/releases/latest)가 필요합니다. 넣는 순서는 [install.md](docs/install.md)에 있습니다. 정식 Gadgetbridge는 이 형식을 거부합니다(2026-12-28 기준).
 
 <br clear="right">
 
