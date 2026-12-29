@@ -1,0 +1,357 @@
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java
+index ab068d1..9147f24 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java
+@@ -284,6 +284,13 @@ public abstract class XiaomiCoordinator extends AbstractBLEDeviceCoordinator {
+         return Collections.emptyList();
+     }
+ 
++    /**
++     * Whether the device uses declarative watchfaces. Such devices accept no other kind, and no other device accepts them.
++     */
++    public boolean usesLayoutWatchfaces() {
++        return false;
++    }
++
+     /**
+      * Returns the screen resolution of the device, or null if it is not known.
+      */
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelper.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelper.java
+index b079346..9280c8e 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelper.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelper.java
+@@ -36,6 +36,7 @@ import java.io.InputStream;
+ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+ import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
+ import java.util.Locale;
+ import java.util.regex.Pattern;
+ import java.util.zip.ZipFile;
+@@ -44,6 +45,7 @@ import nodomain.freeyourgadget.gadgetbridge.GBApplication;
+ import nodomain.freeyourgadget.gadgetbridge.service.btle.BLETypeConversions;
+ import nodomain.freeyourgadget.gadgetbridge.service.devices.xiaomi.XiaomiBitmapUtils;
+ import nodomain.freeyourgadget.gadgetbridge.util.ArrayUtils;
++import nodomain.freeyourgadget.gadgetbridge.util.CheckSums;
+ import nodomain.freeyourgadget.gadgetbridge.util.FileUtils;
+ import nodomain.freeyourgadget.gadgetbridge.util.GBZipFile;
+ import nodomain.freeyourgadget.gadgetbridge.util.StringUtils;
+@@ -53,6 +55,12 @@ import nodomain.freeyourgadget.gadgetbridge.util.ZipFileException;
+ public class XiaomiFWHelper {
+     private static final Logger LOG = LoggerFactory.getLogger(XiaomiFWHelper.class);
+     private static final byte[] WATCHFACE_V3_HEADER = new byte[]{0x00, 0x00, 0x06, 0x07, 0x00, 0x02, 0x00, 0x01};
++    // Declarative watchfaces, made only of images and layout records (Smart Band 11 Active). The Smart Band 9 Active
++    // uses the same container with layout version 0 and native code inside, and must not be mixed up with these.
++    private static final byte[] WATCHFACE_LAYOUT_HEADER = new byte[]{(byte) 0xCD, (byte) 0xAB, 0x34, 0x12};
++    private static final int WATCHFACE_LAYOUT_VERSION = 2;
++    private static final int WATCHFACE_LAYOUT_RECORDS_OFFSET = 0x100;
++    private static final int WATCHFACE_LAYOUT_RECORD_SIZE = 76;
+     // TODO use to determine translatable face name displayed in UI
+     private static final String[] FACE_LOCALE_BITMAP_LIST = new String[]{
+         "en_US",
+@@ -93,6 +101,7 @@ public class XiaomiFWHelper {
+     private boolean valid;
+     private boolean typeFirmware;
+     private boolean typeWatchface;
++    private boolean layoutWatchface;
+     private boolean typeRpk;
+ 
+     private String id;
+@@ -137,6 +146,13 @@ public class XiaomiFWHelper {
+         return typeWatchface;
+     }
+ 
++    /**
++     * Whether this is a declarative watchface, as used by the Smart Band 11 Active.
++     */
++    public boolean isLayoutWatchface() {
++        return layoutWatchface;
++    }
++
+     public boolean isFirmware() {
+         return typeFirmware;
+     }
+@@ -186,6 +202,11 @@ public class XiaomiFWHelper {
+         } else if (parseAsWatchfaceV3()) {
+             valid = true;
+             typeWatchface = true;
++        } else if (parseAsLayoutWatchface()) {
++            assert id != null;
++            valid = true;
++            typeWatchface = true;
++            layoutWatchface = true;
+         } else if (parseAsFirmware()) {
+             assert version != null;
+             valid = true;
+@@ -460,6 +481,63 @@ public class XiaomiFWHelper {
+         return true;
+     }
+ 
++    private boolean parseAsLayoutWatchface() {
++        if (fw.length < WATCHFACE_LAYOUT_RECORDS_OFFSET || !ArrayUtils.equals(fw, WATCHFACE_LAYOUT_HEADER, 0)) {
++            LOG.warn("File header not a layout watchface");
++            return false;
++        }
++
++        final int layoutVersion = BLETypeConversions.toUint16(fw, 0x7e);
++        if (layoutVersion != WATCHFACE_LAYOUT_VERSION) {
++            LOG.warn("Unsupported watchface layout version {}", layoutVersion);
++            return false;
++        }
++
++        // The band is not known to validate the file by itself, so refuse anything that is not fully consistent
++        final int dataOffset = BLETypeConversions.toUint32(fw, 0x04);
++        final int dataSize = BLETypeConversions.toUint32(fw, 0x6c);
++        final int recordCount = BLETypeConversions.toUint32(fw, 0x70);
++        if (recordCount <= 0 || recordCount > 0x3ff || dataSize < 0
++            || dataOffset < WATCHFACE_LAYOUT_RECORDS_OFFSET + recordCount * WATCHFACE_LAYOUT_RECORD_SIZE
++            || (long) dataOffset + dataSize > fw.length) {
++            LOG.warn("Invalid layout watchface: {} records, data at {} size {}", recordCount, dataOffset, dataSize);
++            return false;
++        }
++
++        String label = null;
++        for (int i = 0; i < recordCount; i++) {
++            final int record = WATCHFACE_LAYOUT_RECORDS_OFFSET + i * WATCHFACE_LAYOUT_RECORD_SIZE;
++            final int crc = BLETypeConversions.toUint32(fw, record);
++            final int offset = BLETypeConversions.toUint32(fw, record + 4);
++            final int size = BLETypeConversions.toUint32(fw, record + 8);
++            if (offset < dataOffset || size < 0 || (long) offset + size > (long) dataOffset + dataSize) {
++                LOG.warn("Watchface record {} is out-of-bounds", i);
++                return false;
++            }
++
++            final byte[] data = Arrays.copyOfRange(fw, offset, offset + size);
++            if (CheckSums.crc16_ccitt(data) != crc) {
++                LOG.warn("Watchface record {} has an invalid checksum", i);
++                return false;
++            }
++            if (ArrayUtils.equals(data, new byte[]{0x7f, 'E', 'L', 'F'}, 0)) {
++                LOG.warn("Watchface record {} contains native code", i);
++                return false;
++            }
++            if (label == null && size > 0 && "labelPreview_resArray".equals(StringUtils.untilNullTerminator(fw, record + 12))) {
++                label = StringUtils.untilNullTerminator(data, 0);
++            }
++        }
++
++        id = String.valueOf(BLETypeConversions.toUint32(fw, 0x74) & 0xffffffffL);
++        name = label != null && !label.isEmpty() ? label : id;
++        previewSize = new Size(BLETypeConversions.toUint16(fw, 0x8c), BLETypeConversions.toUint16(fw, 0x8e));
++
++        LOG.debug("Parsed layout watchface: id={}, name={}, screenSize={}", id, name, previewSize);
++
++        return true;
++    }
++
+     private boolean parseAsFirmware() {
+         // Only test for Mi Band 8 Pro
+         if (fw[0] == 96 && fw[1] == 90 && fw[2] == 90 && fw[4] == 126) {
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandler.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandler.java
+index 8754a7b..4464584 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandler.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandler.java
+@@ -122,6 +122,13 @@ public class XiaomiInstallHandler implements InstallHandler {
+ 
+         installActivity.setInstallItem(installItem);
+ 
++        // Several bands share a screen size but not a watchface format, and a wrong one can brick them (#6968)
++        if (helper.isLayoutWatchface() != coordinator.usesLayoutWatchfaces()) {
++            installActivity.setInfoText(mContext.getString(R.string.fwinstaller_file_not_compatible_to_device));
++            installActivity.setInstallEnabled(false);
++            return;
++        }
++
+         final boolean resolutionMatches = previewSize != null &&
+             (knownPreviewSizes.contains(previewSize) || previewSize.equals(screenSize));
+         final boolean checkScreenSize = !resolutionMatches && screenSize != null && previewSize != null;
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11ActiveCoordinator.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11ActiveCoordinator.java
+index 18a7434..df3958d 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11ActiveCoordinator.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11ActiveCoordinator.java
+@@ -36,6 +36,11 @@ public class MiBand11ActiveCoordinator extends XiaomiCoordinator {
+         return DeviceKind.FITNESS_BAND;
+     }
+ 
++    @Override
++    public boolean usesLayoutWatchfaces() {
++        return true;
++    }
++
+     @Override
+     public Size getScreenSize() {
+         return new Size(172, 320);
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWatchfaceService.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWatchfaceService.java
+index c60fcfb..02eed31 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWatchfaceService.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiWatchfaceService.java
+@@ -112,6 +112,11 @@ public class XiaomiWatchfaceService extends AbstractXiaomiService implements Xia
+         activeWatchface = null;
+ 
+         for (final var watchface : watchfaceList.getWatchfaceList()) {
++            if (!isWatchfaceId(watchface.getId())) {
++                // Some bands list a placeholder without a real id while a face is being installed
++                LOG.warn("Ignoring watchface with non-numeric id {}", watchface.getId());
++                continue;
++            }
+             final UUID uuid = toWatchfaceUUID(watchface.getId());
+             allWatchfaces.add(uuid);
+             if (watchface.getCanDelete()) {
+@@ -218,6 +223,10 @@ public class XiaomiWatchfaceService extends AbstractXiaomiService implements Xia
+         );
+     }
+ 
++    public static boolean isWatchfaceId(final String id) {
++        return id.matches("[0-9]{1,32}");
++    }
++
+     public static UUID toWatchfaceUUID(final String id) {
+         // Watchface IDs are numbers as strings - pad them to the right with F
+         // and encode as UUID
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelperTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelperTest.java
+index e814fd2..a00af0a 100644
+--- a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelperTest.java
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiFWHelperTest.java
+@@ -1,6 +1,7 @@
+ package nodomain.freeyourgadget.gadgetbridge.devices.xiaomi;
+ 
+ import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
+ import static org.junit.Assert.assertTrue;
+ 
+ import android.net.Uri;
+@@ -16,8 +17,10 @@ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
++import java.util.Arrays;
+ 
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand10Coordinator;
++import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand11ActiveCoordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand7ProCoordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand8Coordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand8ProCoordinator;
+@@ -33,6 +36,7 @@ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.RedmiWatch5Li
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.XiaomiWatchS3Coordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.XiaomiWatchS4Coordinator;
+ import nodomain.freeyourgadget.gadgetbridge.test.TestBase;
++import nodomain.freeyourgadget.gadgetbridge.util.CheckSums;
+ import nodomain.freeyourgadget.gadgetbridge.util.GB;
+ 
+ @SuppressWarnings("SameParameterValue")
+@@ -280,6 +284,55 @@ public class XiaomiFWHelperTest extends TestBase {
+         );
+     }
+ 
++    @Test
++    public void testMiBand11Active() throws IOException {
++        final XiaomiFWHelper helper = parse(buildLayoutWatchface(2, "Test face".getBytes(StandardCharsets.UTF_8)));
++
++        assertTrue(helper.isValid());
++        assertTrue(helper.isWatchface());
++        assertTrue(helper.isLayoutWatchface());
++        assertEquals("900", helper.getId());
++        assertEquals("Test face", helper.getName());
++        assertEquals(new MiBand11ActiveCoordinator().getScreenSize(), helper.getPreviewSize());
++    }
++
++    @Test
++    public void testLayoutWatchfaceRejected() throws IOException {
++        final byte[] label = "Test face".getBytes(StandardCharsets.UTF_8);
++        // Smart Band 9 Active: same container, other layout version, native code
++        assertFalse(parse(buildLayoutWatchface(0, label)).isValid());
++        assertFalse(parse(buildLayoutWatchface(2, new byte[]{0x7f, 'E', 'L', 'F', 1, 1, 1, 0})).isValid());
++
++        final byte[] corrupted = buildLayoutWatchface(2, label);
++        corrupted[0x1000] ^= 1;
++        assertFalse(parse(corrupted).isValid());
++
++        final byte[] face = buildLayoutWatchface(2, label);
++        assertFalse(parse(Arrays.copyOf(face, face.length - 1)).isValid());
++    }
++
++    static byte[] buildLayoutWatchface(final int layoutVersion, final byte[] label) {
++        final int dataOffset = 0x1000;
++        final byte[] data = Arrays.copyOf(label, 64);
++        final ByteBuffer bb = ByteBuffer.allocate(dataOffset + data.length).order(ByteOrder.LITTLE_ENDIAN);
++        bb.put(new byte[]{(byte) 0xcd, (byte) 0xab, 0x34, 0x12});
++        bb.putInt(0x04, dataOffset);
++        bb.putInt(0x6c, data.length);
++        bb.putInt(0x70, 1);
++        bb.putInt(0x74, 900);
++        bb.putShort(0x7e, (short) layoutVersion);
++        bb.putShort(0x8c, (short) 172);
++        bb.putShort(0x8e, (short) 320);
++        bb.putInt(0x100, CheckSums.crc16_ccitt(data));
++        bb.putInt(0x104, dataOffset);
++        bb.putInt(0x108, data.length);
++        bb.position(0x10c);
++        bb.put("labelPreview_resArray".getBytes(StandardCharsets.US_ASCII));
++        bb.position(dataOffset);
++        bb.put(data);
++        return bb.array();
++    }
++
+     private void assertWatchface(final XiaomiCoordinator coordinator,
+                                  final String headerHex,
+                                  final int previewOffset,
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandlerTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandlerTest.java
+index 8551785..4cf5a71 100644
+--- a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandlerTest.java
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiInstallHandlerTest.java
+@@ -14,14 +14,17 @@ import org.junit.rules.TemporaryFolder;
+ 
+ import java.io.File;
+ import java.io.IOException;
++import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ 
+ import nodomain.freeyourgadget.gadgetbridge.R;
+ import nodomain.freeyourgadget.gadgetbridge.activities.install.InstallActivity;
+ import nodomain.freeyourgadget.gadgetbridge.devices.DeviceCoordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand10Coordinator;
++import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand11ActiveCoordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand8ActiveCoordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand8Coordinator;
++import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand9ActiveCoordinator;
+ import nodomain.freeyourgadget.gadgetbridge.devices.xiaomi.watches.MiBand9Coordinator;
+ import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
+ import nodomain.freeyourgadget.gadgetbridge.test.TestBase;
+@@ -117,6 +120,37 @@ public class XiaomiInstallHandlerTest extends TestBase {
+         verify(activity).setInstallEnabled(true);
+     }
+ 
++    @Test
++    public void testLayoutWatchfaceMatches() throws IOException {
++        final InstallActivity activity = validate(new MiBand11ActiveCoordinator(), buildLayoutWatchface());
++
++        verify(activity).setInfoText(getContext().getString(R.string.watchface_install_resolution_matches));
++        verify(activity).setInstallConfirmation(getContext().getString(R.string.watchface_install_confirm_risk));
++        verify(activity).setInstallEnabled(true);
++    }
++
++    @Test
++    public void testLayoutWatchfaceOnOtherDevice() throws IOException {
++        final InstallActivity activity = validate(new MiBand9ActiveCoordinator(), buildLayoutWatchface());
++
++        verify(activity).setInfoText(getContext().getString(R.string.fwinstaller_file_not_compatible_to_device));
++        verify(activity, never()).setInstallConfirmation(any());
++        verify(activity).setInstallEnabled(false);
++    }
++
++    @Test
++    public void testOtherWatchfaceOnLayoutDevice() throws IOException {
++        final InstallActivity activity = validate(new MiBand11ActiveCoordinator(), buildWatchface(172, 320));
++
++        verify(activity).setInfoText(getContext().getString(R.string.fwinstaller_file_not_compatible_to_device));
++        verify(activity, never()).setInstallConfirmation(any());
++        verify(activity).setInstallEnabled(false);
++    }
++
++    private static byte[] buildLayoutWatchface() {
++        return XiaomiFWHelperTest.buildLayoutWatchface(2, "Test face".getBytes(StandardCharsets.UTF_8));
++    }
++
+     private static byte[] buildWatchface(final int previewWidth, final int previewHeight) {
+         return XiaomiFWHelperTest.buildWatchfaceV2(0, 0, previewWidth, previewHeight, new byte[0]);
+     }
